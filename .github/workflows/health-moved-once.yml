@@ -1,45 +1,48 @@
-name: One-off - replace /health/ page
+name: One-off - make old health files private
 on:
   push:
     branches: ['claude/health-moved']
     paths: ['.github/workflows/health-moved-once.yml']
 permissions: {}
 jobs:
-  replace:
+  move:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
-      - name: Replace index.html
+      - name: Move files out of the web folder
         env:
           K: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
           umask 077; printf '%s\n' "$K" > /tmp/dk
           ssh -i /tmp/dk -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o BatchMode=yes -o LogLevel=ERROR \
             ubuntu@williambunarto.duckdns.org 'bash -s' <<'REMOTE'
+          # This log is public: print counts only, never file names or contents.
           set -euo pipefail
-          BLOCK=$(sudo -n nginx -T 2>/dev/null | awk '/location[^{]*\/health\/?[ \t]*\{/{p=1} p{print} p&&/\}/{p=0}')
-          echo "--- live nginx block"; echo "$BLOCK"
-          DIRS=$(echo "$BLOCK" | sed -nE 's/^[ \t]*alias[ \t]+([^;]+);.*/\1/p' | sort -u)
-          # Stop unless the live config serves exactly the expected folder.
-          [ "$DIRS" = "/home/ubuntu/healthos/" ] || { echo "ABORT: unexpected folder: $DIRS"; exit 1; }
-          F=/home/ubuntu/healthos/index.html
-          [ "$(realpath "$F")" = "$F" ] || { echo "ABORT: index.html is a link"; exit 1; }
-          echo "before: $(stat -c '%s bytes, modified %y' "$F")"
-          grep -q 'Health OS' "$F" || { echo "ABORT: not the Health OS dashboard"; exit 1; }
-          printf '%s\n' '<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><title>Sudah pindah</title></head><body><p>Sudah pindah</p></body></html>' > "$F"
-          echo "after: $(stat -c '%s bytes' "$F")"
-          # Counts only: this log is public.
-          echo "other files in folder: $(find /home/ubuntu/healthos -type f ! -path "$F" | wc -l)"
-          echo "other files containing HbA1c: $(grep -rlI HbA1c /home/ubuntu/healthos | wc -l || true)"
-          echo "crontab lines mentioning healthos: $(crontab -l 2>/dev/null | grep -c healthos || true)"
+          S=/home/ubuntu/healthos; D=/home/ubuntu/healthos-arsip; A=/home/ubuntu/health_api.py
+          echo "health_api: running=$(pgrep -fc '[h]ealth_api.py' || true) GET_handlers=$(grep -cE 'do_GET|\.get\(.?["/]|route\(' $A || true) auth_mentions=$(grep -ciE 'authorization|api_key|token|password|401|403' $A || true) health_terms=$(grep -ciE 'hba1c|glucose|kolesterol|cholesterol|weight|berat' $A || true)"
+          echo "/api/ via nginx: HTTP $(curl -s -m 10 -o /tmp/.apichk -w '%{http_code}' http://localhost/api/ || true)"; rm -f /tmp/.apichk
+          REFS=$(cat $A /home/ubuntu/bot.py 2>/dev/null | grep -c 'healthos' || true)
+          echo "references to healthos in bot/API: $REFS"
+          [ "$REFS" = 0 ] || { echo "ABORT: bot or API uses this folder"; exit 1; }
+          mapfile -d '' FILES < <(find "$S" -type f ! -path "$S/index.html" -printf '%P\0')
+          echo "files to move: ${#FILES[@]}"
+          [ "${#FILES[@]}" = 5 ] || { echo "ABORT: expected 5"; exit 1; }
+          [ ! -e "$D" ] || { echo "ABORT: archive already exists"; exit 1; }
+          leaks() { local n=0 f u; for f in "${FILES[@]}"; do
+            u=$(python3 -c 'import sys,urllib.parse as p;print(p.quote(sys.argv[1]))' "$f")
+            if curl -s -m 10 "http://localhost/health/$u" | grep -a HbA1c >/dev/null; then n=$((n+1)); fi
+          done; echo $n; }
+          echo "publicly readable before: $(leaks)"
+          mkdir -m 700 "$D"
+          for f in "${FILES[@]}"; do mkdir -p "$D/$(dirname "$f")"; mv -n -- "$S/$f" "$D/$f"; done
+          echo "publicly readable after: $(leaks)"
+          echo "left in web folder: $(find "$S" -type f | wc -l); in archive: $(find "$D" -type f | wc -l); archive mode: $(stat -c %a "$D")"
+          echo "files with HbA1c left in web folder: $(grep -rl HbA1c "$S" | wc -l || true)"
           REMOTE
       - name: Remove key
         if: always()
         run: rm -f /tmp/dk
-      - name: Verify over public HTTP
+      - name: Verify page
         run: |
-          curl -sS -w '\nHTTP %{http_code}, %{size_download} bytes\n' http://williambunarto.duckdns.org/health/ -o /tmp/p
-          echo "HbA1c count: $(grep -c HbA1c /tmp/p || true)"
-          echo "Sudah pindah count: $(grep -c 'Sudah pindah' /tmp/p || true)"
-          grep -q 'Sudah pindah' /tmp/p && ! grep -q HbA1c /tmp/p
-          for p in wealth trade padel wbagent; do echo "/$p/ $(curl -s -o /dev/null -m 15 -w '%{http_code}' http://williambunarto.duckdns.org/$p/)"; done
+          curl -sS http://williambunarto.duckdns.org/health/ -o /tmp/p
+          echo "HbA1c: $(grep -c HbA1c /tmp/p || true), Sudah pindah: $(grep -c 'Sudah pindah' /tmp/p || true)"
