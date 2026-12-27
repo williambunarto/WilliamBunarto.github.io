@@ -1,0 +1,45 @@
+name: One-off - replace /health/ page
+on:
+  push:
+    branches: ['claude/health-moved']
+    paths: ['.github/workflows/health-moved-once.yml']
+permissions: {}
+jobs:
+  replace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Replace index.html
+        env:
+          K: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          umask 077; printf '%s\n' "$K" > /tmp/dk
+          ssh -i /tmp/dk -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o BatchMode=yes -o LogLevel=ERROR \
+            ubuntu@williambunarto.duckdns.org 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          BLOCK=$(sudo -n nginx -T 2>/dev/null | awk '/location[^{]*\/health\/?[ \t]*\{/{p=1} p{print} p&&/\}/{p=0}')
+          echo "--- live nginx block"; echo "$BLOCK"
+          DIRS=$(echo "$BLOCK" | sed -nE 's/^[ \t]*alias[ \t]+([^;]+);.*/\1/p' | sort -u)
+          # Stop unless the live config serves exactly the expected folder.
+          [ "$DIRS" = "/home/ubuntu/healthos/" ] || { echo "ABORT: unexpected folder: $DIRS"; exit 1; }
+          F=/home/ubuntu/healthos/index.html
+          [ "$(realpath "$F")" = "$F" ] || { echo "ABORT: index.html is a link"; exit 1; }
+          echo "before: $(stat -c '%s bytes, modified %y' "$F")"
+          grep -q 'Health OS' "$F" || { echo "ABORT: not the Health OS dashboard"; exit 1; }
+          printf '%s\n' '<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><title>Sudah pindah</title></head><body><p>Sudah pindah</p></body></html>' > "$F"
+          echo "after: $(stat -c '%s bytes' "$F")"
+          # Counts only: this log is public.
+          echo "other files in folder: $(find /home/ubuntu/healthos -type f ! -path "$F" | wc -l)"
+          echo "other files containing HbA1c: $(grep -rlI HbA1c /home/ubuntu/healthos | wc -l || true)"
+          echo "crontab lines mentioning healthos: $(crontab -l 2>/dev/null | grep -c healthos || true)"
+          REMOTE
+      - name: Remove key
+        if: always()
+        run: rm -f /tmp/dk
+      - name: Verify over public HTTP
+        run: |
+          curl -sS -w '\nHTTP %{http_code}, %{size_download} bytes\n' http://williambunarto.duckdns.org/health/ -o /tmp/p
+          echo "HbA1c count: $(grep -c HbA1c /tmp/p || true)"
+          echo "Sudah pindah count: $(grep -c 'Sudah pindah' /tmp/p || true)"
+          grep -q 'Sudah pindah' /tmp/p && ! grep -q HbA1c /tmp/p
+          for p in wealth trade padel wbagent; do echo "/$p/ $(curl -s -o /dev/null -m 15 -w '%{http_code}' http://williambunarto.duckdns.org/$p/)"; done
