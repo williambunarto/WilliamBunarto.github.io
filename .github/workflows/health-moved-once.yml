@@ -1,47 +1,103 @@
-name: One-off - make old health files private
+name: One-off - close health API to the internet
 on:
   push:
     branches: ['claude/health-moved']
     paths: ['.github/workflows/health-moved-once.yml']
 permissions: {}
 jobs:
-  move:
+  close:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Move files out of the web folder
+      - name: Patch and restart health API
         env:
           K: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
           umask 077; printf '%s\n' "$K" > /tmp/dk
           ssh -i /tmp/dk -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o BatchMode=yes -o LogLevel=ERROR \
-            ubuntu@williambunarto.duckdns.org 'bash -s' <<'REMOTE'
-          # This log is public: print counts only, never file names or contents.
-          set -euo pipefail
-          S=/home/ubuntu/healthos; D=/home/ubuntu/healthos-arsip; A=/home/ubuntu/health_api.py
-          C=$(curl -s -m 10 -o /tmp/.apichk -w '%{http_code}' http://localhost/api/health || true)
-          echo "API /api/health without login: HTTP $C, $(stat -c %s /tmp/.apichk) bytes, top-level keys: $(python3 -c 'import json;print(len(json.load(open("/tmp/.apichk"))))' || true)"; rm -f /tmp/.apichk
-          echo "bot lines using API or health.db: $(grep -cE '8081|/api/health|health\.db' /home/ubuntu/bot.py || true)"
-          [ "$(grep -c healthos $A /home/ubuntu/bot.py | awk -F: '{n+=$2} END{print n}')" = 1 ] || { echo "ABORT: references changed"; exit 1; }
-          mapfile -d '' FILES < <(find "$S" -type f ! -path "$S/index.html" -printf '%P\0')
-          echo "files to move: ${#FILES[@]}"
-          [ "${#FILES[@]}" = 5 ] || { echo "ABORT: expected 5"; exit 1; }
-          [ ! -e "$D" ] || { echo "ABORT: archive already exists"; exit 1; }
-          leaks() { local n=0 f u; for f in "${FILES[@]}"; do
-            u=$(python3 -c 'import sys,urllib.parse as p;print(p.quote(sys.argv[1]))' "$f")
-            if curl -s -m 10 "http://localhost/health/$u" | grep -a HbA1c >/dev/null; then n=$((n+1)); fi
-          done; echo $n; }
-          echo "publicly readable before: $(leaks)"
-          mkdir -m 700 "$D"
-          for f in "${FILES[@]}"; do mkdir -p "$D/$(dirname "$f")"; mv -n -- "$S/$f" "$D/$f"; done
-          echo "publicly readable after: $(leaks)"
-          echo "left in web folder: $(find "$S" -type f | wc -l); in archive: $(find "$D" -type f | wc -l); archive mode: $(stat -c %a "$D")"
-          echo "files with HbA1c left in web folder: $(grep -rl HbA1c "$S" | wc -l || true)"
+            ubuntu@williambunarto.duckdns.org 'python3 -' <<'REMOTE'
+          # This log is public: print status only, never file contents.
+          import os, re, shutil, signal, subprocess as sp, sys, time, urllib.request, urllib.error
+          A = '/home/ubuntu/health_api.py'; BAK = A + '.bak-before-private'
+          def sh(*c): return sp.run(c, capture_output=True, text=True).stdout.strip()
+          def stop(m): print('ABORT:', m); sys.exit(1)
+          def code(url, method='GET'):
+              r = urllib.request.Request(url, method=method, data=b'{}' if method == 'POST' else None,
+                                         headers={'Content-Type': 'application/json'})
+              try: return urllib.request.urlopen(r, timeout=8).status
+              except urllib.error.HTTPError as e: return e.code
+              except Exception: return 0
+          conf = sh('sudo', '-n', 'nginx', '-T')
+          blocks = re.findall(r'location[^{]*\{[^}]*127\.0\.0\.1:8081[^}]*\}', conf) + re.findall(r'location[^{]*\{[^}]*localhost:8081[^}]*\}', conf)
+          print('nginx blocks to API:', len(blocks))
+          if not blocks or not all('X-Real-IP' in b for b in blocks): stop('nginx does not mark every proxied request')
+          use = [l for l in open('/home/ubuntu/bot.py') if re.search(r'8081|/api/health|health\.db', l)]
+          if any('duckdns' in l for l in use): stop('bot uses the public address')
+          print('bot uses local access only:', len(use), 'line')
+          src = open(A).read()
+          if 'health data is private' in src: stop('already patched')
+          m = re.findall(r'^app\s*=\s*Flask\(.*\)[ \t]*$', src, re.M)
+          if len(m) != 1: stop('app line not found once')
+          pids = [p for p in sh('pgrep', '-f', r'python3?[^ ]* .*health_api\.py').split() if p != str(os.getpid())]
+          if len(pids) != 1: stop('expected 1 process, found %d' % len(pids))
+          pid = pids[0]
+          unit = sh('ps', '-o', 'unit=', '-p', pid)
+          svc = unit.endswith('.service') and sh('systemctl', 'show', '-p', 'MainPID', '--value', unit) == pid
+          print('managed by systemd:', svc)
+          args = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')[:-1]
+          cwd = os.readlink(f'/proc/{pid}/cwd')
+          env = dict(e.split(b'=', 1) for e in open(f'/proc/{pid}/environ', 'rb').read().split(b'\0') if b'=' in e)
+          out = os.readlink(f'/proc/{pid}/fd/1')
+          if not os.path.isfile(out): out = '/dev/null'
+          cur = [int(pid)]
+          def restart():
+              if svc: sp.run(['sudo', '-n', 'systemctl', 'restart', unit], check=True)
+              else:
+                  try: os.kill(cur[0], signal.SIGTERM)
+                  except ProcessLookupError: pass
+                  time.sleep(2)
+                  f = open(out, 'ab')
+                  cur[0] = sp.Popen(args, cwd=cwd, env=env, stdin=sp.DEVNULL, stdout=f, stderr=f, start_new_session=True).pid
+              for _ in range(15):
+                  time.sleep(1)
+                  if code('http://127.0.0.1:8081/api/health'): return
+          guard = m[0] + '''
+
+          # health data is private: nginx sets X-Real-IP on every internet request,
+          # so only programs on this server (direct to port 8081) may use /api/health.
+          @app.before_request
+          def _private_health():
+              if request.path.startswith('/api/health') and request.headers.get('X-Real-IP'):
+                  return jsonify({'error': 'forbidden'}), 403
+          '''
+          new = src.replace(m[0], guard, 1)
+          compile(new, A, 'exec')
+          N, L = 'http://localhost/api', 'http://127.0.0.1:8081/api'
+          notify_before = code(N + '/notify', 'POST')
+          print('before: internet', code(N + '/health'), 'local', code(L + '/health'), 'notify', notify_before)
+          if os.path.exists(BAK): stop('backup already exists')
+          shutil.copy2(A, BAK); os.chmod(BAK, 0o600)
+          open(A, 'w').write(new)
+          ok = False
+          try:
+              restart()
+              got = [code(N + '/health'), code(N + '/health/none'), code(N + '/health/summary/today'), code(N + '/health/none', 'DELETE')]
+              loc, nt = code(L + '/health'), code(N + '/notify', 'POST')
+              print('after: internet', got, 'local', loc, 'notify', nt)
+              ok = got == [403] * 4 and loc == 200 and nt == notify_before
+          finally:
+              if not ok:
+                  shutil.copyfile(BAK, A); restart()
+                  print('ROLLED BACK, local', code(L + '/health'))
+          print('RESULT', 'ok' if ok else 'failed')
+          sys.exit(0 if ok else 1)
           REMOTE
       - name: Remove key
         if: always()
         run: rm -f /tmp/dk
-      - name: Verify page
+      - name: Verify over public HTTP
+        if: always()
         run: |
-          curl -sS http://williambunarto.duckdns.org/health/ -o /tmp/p
-          echo "HbA1c: $(grep -c HbA1c /tmp/p || true), Sudah pindah: $(grep -c 'Sudah pindah' /tmp/p || true)"
+          H=http://williambunarto.duckdns.org
+          for p in api/health api/health/summary/today health/ health/index.html.bak wealth/ trade/ padel/; do
+            echo "PUBLIC /$p $(curl -s -m 10 -o /tmp/p -w '%{http_code} %{size_download} bytes' $H/$p) HbA1c=$(grep -c HbA1c /tmp/p || true)"; done
